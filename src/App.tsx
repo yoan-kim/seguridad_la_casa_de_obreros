@@ -15,6 +15,9 @@ import {
   ExternalLink,
   X,
   RotateCcw,
+  Copy,
+  Check,
+  Loader2,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import {
@@ -36,11 +39,17 @@ import { GoogleSheetsPanel } from './components/GoogleSheetsPanel';
 import {
   buildTelegramSummaryMessage,
   DEFAULT_TELEGRAM_CONFIG,
+  maskSensitiveToken,
+  PhotoSizesKb,
+  sendTelegramPhotoAlbum,
   sendTelegramSummaryReport,
+  TelegramDebugError,
 } from './services/telegramService';
 import {
   appendInspectionToGoogleSheets,
   createSecuritySpreadsheet,
+  DEFAULT_GOOGLE_ACCOUNT,
+  findOrCreateDefaultSecuritySpreadsheet,
   googleSignIn,
   initAuth,
   logout,
@@ -101,10 +110,20 @@ export default function App() {
   const [lightsOffConfirmed, setLightsOffConfirmed] = useState<boolean>(false); // 4. 모든 불을 껐습니까? "네"
   const [notes, setNotes] = useState<string>('');
 
-  // 4. Submission & Modal States
+  // 4. Submission, Compression, Debug & Modal States
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitStage, setSubmitStage] = useState<
+    'idle' | 'sending_photos' | 'sending_text' | 'saving_sheet' | 'done'
+  >('idle');
+  const [compressingSlots, setCompressingSlots] = useState<{
+    1: boolean;
+    2: boolean;
+    3: boolean;
+  }>({ 1: false, 2: false, 3: false });
   const [submitSuccess, setSubmitSuccess] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [debugError, setDebugError] = useState<TelegramDebugError | null>(null);
+  const [copiedDebug, setCopiedDebug] = useState(false);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [previewModal, setPreviewModal] = useState<{ url: string; title: string } | null>(null);
 
@@ -161,6 +180,16 @@ export default function App() {
       const res = await googleSignIn();
       if (res) {
         setGoogleUser(res.user);
+        // Automatically locate or create the default security spreadsheet in kya98920933@gmail.com's Drive
+        if (!spreadsheetId.trim()) {
+          setIsCreatingSheet(true);
+          try {
+            const resolved = await findOrCreateDefaultSecuritySpreadsheet(res.accessToken);
+            handleSpreadsheetIdChange(resolved.spreadsheetId);
+          } finally {
+            setIsCreatingSheet(false);
+          }
+        }
       }
     } catch (err: any) {
       setSubmitError(err?.message || 'Google Sign-In failed');
@@ -204,44 +233,68 @@ export default function App() {
     }
   };
 
-  // Strict Validation Gate: All 3 photos + 4th lights-off "Yes" checkbox must be completed
+  const isAnyCompressing = compressingSlots[1] || compressingSlots[2] || compressingSlots[3];
+
+  // Strict Validation Gate: All 3 compressed photo Blobs + 4th lights-off "Yes" checkbox must be completed
   const isAllValid = Boolean(
     selectedInspector &&
-      photoSlot1 &&
-      photoSlot2 &&
-      photoSlot3 &&
+      photoSlot1?.blob &&
+      photoSlot2?.blob &&
+      photoSlot3?.blob &&
       lightsOffConfirmed === true
   );
 
+  const missingItems: string[] = [];
+  if (!photoSlot1?.blob) missingItems.push(`01. ${t.slot1Title}`);
+  if (!photoSlot2?.blob) missingItems.push(`02. ${t.slot2Title}`);
+  if (!photoSlot3?.blob) missingItems.push(`03. ${t.slot3Title}`);
+  if (!lightsOffConfirmed) {
+    missingItems.push(lang === 'ko' ? '04. 소등 최종 확인 체크' : '04. Confirmación de luces apagadas');
+  }
+
   const completedCount =
-    (photoSlot1 ? 1 : 0) +
-    (photoSlot2 ? 1 : 0) +
-    (photoSlot3 ? 1 : 0) +
+    (photoSlot1?.blob ? 1 : 0) +
+    (photoSlot2?.blob ? 1 : 0) +
+    (photoSlot3?.blob ? 1 : 0) +
     (lightsOffConfirmed ? 1 : 0);
 
   const handleTriggerSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAllValid || isSubmitting) return;
+    if (!isAllValid || isSubmitting || isAnyCompressing) return;
+    setShowConfirmModal(true);
+  };
 
-    // If mutating a connected Google Sheet (OAuth or Webhook), show explicit confirmation modal
-    const willMutateGoogleSheet = Boolean(
-      (googleUser && spreadsheetId.trim()) ||
-        webhookUrl.trim().startsWith('https://script.google.com')
-    );
+  const formatDebugErrorText = (err: TelegramDebugError): string => {
+    const safeDesc = maskSensitiveToken(err.description, DEFAULT_TELEGRAM_CONFIG.botToken);
+    return [
+      `[Telegram 전송 디버그 리포트 | ${err.timestamp}]`,
+      `1. 실패 단계: ${err.stage}`,
+      `2. HTTP 상태 코드: ${err.httpStatus}`,
+      `3. Telegram error_code / description: ${err.errorCode ?? 'N/A'} | ${safeDesc}`,
+      `4. 적용된 chat_id / message_thread_id: ${err.chatId} / ${err.messageThreadId}`,
+      `5. 압축 후 사진 크기 (KB): 1. 대문(door1.jpg) ${err.photoSizesKb.door1} KB | 2. 현관문(door2.jpg) ${err.photoSizesKb.door2} KB | 3. 식당 철문(door3.jpg) ${err.photoSizesKb.door3} KB`,
+    ].join('\n');
+  };
 
-    if (willMutateGoogleSheet) {
-      setShowConfirmModal(true);
-    } else {
-      executeReportSubmission();
+  const handleCopyDebugError = async () => {
+    if (!debugError) return;
+    try {
+      await navigator.clipboard.writeText(formatDebugErrorText(debugError));
+      setCopiedDebug(true);
+      setTimeout(() => setCopiedDebug(false), 2500);
+    } catch {
+      // Fallback ignored if clipboard blocked
     }
   };
 
-  const executeReportSubmission = async () => {
-    if (!photoSlot1 || !photoSlot2 || !photoSlot3 || !lightsOffConfirmed) return;
+  const executeReportSubmission = async (options?: { connectGoogleFirst?: boolean }) => {
+    if (!photoSlot1?.blob || !photoSlot2?.blob || !photoSlot3?.blob || !lightsOffConfirmed) return;
 
     setShowConfirmModal(false);
     setIsSubmitting(true);
     setSubmitError(null);
+    setDebugError(null);
+    setCopiedDebug(false);
 
     const submitTime = new Date();
     const timeStr = submitTime.toLocaleTimeString([], {
@@ -251,35 +304,98 @@ export default function App() {
     const dayOfWeekKo = TRANSLATIONS.ko.days[todayIndex];
     const dayOfWeekEs = TRANSLATIONS.es.days[todayIndex];
 
-    const cleanSheetId = spreadsheetId.includes('/spreadsheets/d/')
-      ? spreadsheetId.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/)?.[1] || spreadsheetId
-      : spreadsheetId.trim();
+    const photoSizesKb: PhotoSizesKb = {
+      door1: photoSlot1.sizeKb,
+      door2: photoSlot2.sizeKb,
+      door3: photoSlot3.sizeKb,
+    };
 
-    const sheetUrl = cleanSheetId
-      ? `https://docs.google.com/spreadsheets/d/${cleanSheetId}/edit`
-      : undefined;
+    let activeStage: 'sendMediaGroup' | 'sendMessage' = 'sendMediaGroup';
 
     try {
-      // 1. Send summary completion message to Telegram topic 23703 via Esdras Bot
-      const telegramRes = await sendTelegramSummaryReport({
-        inspector: selectedInspector,
-        dateStr: formattedDate,
-        timeStr,
-        dayOfWeekKo,
-        dayOfWeekEs,
-        notes,
-        sheetUrl,
-      });
-
-      if (!telegramRes.ok) {
-        throw new Error(
-          lang === 'ko'
-            ? `텔레그램 전송 실패: ${telegramRes.error}`
-            : `Error al enviar a Telegram: ${telegramRes.error}`
-        );
+      // If user explicitly chose to connect Google Sheets first, run popup within click gesture
+      let freshToken: string | null = null;
+      if (options?.connectGoogleFirst && !googleUser) {
+        const authRes = await googleSignIn();
+        if (authRes) {
+          setGoogleUser(authRes.user);
+          freshToken = authRes.accessToken;
+        }
       }
 
-      // 2. Build cumulative entry (Date, Inspector, 3 Photos, Lights Off Checkbox)
+      // STEP 1 (방식 B): Send 3 ultra-lightweight compressed photos as a single Telegram album
+      activeStage = 'sendMediaGroup';
+      setSubmitStage('sending_photos');
+      const albumRes = await sendTelegramPhotoAlbum({
+        door1: photoSlot1.blob,
+        door2: photoSlot2.blob,
+        door3: photoSlot3.blob,
+        sizesKb: photoSizesKb,
+      });
+
+      if (!albumRes.ok) {
+        // Strictly abort Step 2 if Step 1 fails
+        setDebugError(
+          albumRes.debugError || {
+            stage: 'sendMediaGroup',
+            httpStatus: 'Unknown',
+            errorCode: 'ALBUM_SEND_FAILED',
+            description: '사진 3장 앨범 전송(sendMediaGroup)에 실패했습니다.',
+            chatId: DEFAULT_TELEGRAM_CONFIG.chatId,
+            messageThreadId: DEFAULT_TELEGRAM_CONFIG.messageThreadId,
+            photoSizesKb,
+            timestamp: new Date().toLocaleTimeString(),
+          }
+        );
+        setSubmitStage('idle');
+        return;
+      }
+
+      // STEP 2 (방식 B): Only after Step 1 succeeds, send the bilingual (Ko + Es) text report
+      activeStage = 'sendMessage';
+      setSubmitStage('sending_text');
+      const cleanExistingSheetId = spreadsheetId.includes('/spreadsheets/d/')
+        ? spreadsheetId.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/)?.[1] || spreadsheetId
+        : spreadsheetId.trim();
+      const existingSheetUrl = cleanExistingSheetId
+        ? `https://docs.google.com/spreadsheets/d/${cleanExistingSheetId}/edit`
+        : undefined;
+
+      const telegramRes = await sendTelegramSummaryReport(
+        {
+          inspector: selectedInspector,
+          dateStr: formattedDate,
+          timeStr,
+          dayOfWeekKo,
+          dayOfWeekEs,
+          notes,
+          sheetUrl: existingSheetUrl,
+        },
+        photoSizesKb
+      );
+
+      if (!telegramRes.ok) {
+        setDebugError(
+          telegramRes.debugError || {
+            stage: 'sendMessage',
+            httpStatus: 'Unknown',
+            errorCode: 'MESSAGE_SEND_FAILED',
+            description: maskSensitiveToken(
+              telegramRes.error || '텍스트 보고 메시지 전송(sendMessage)에 실패했습니다.',
+              DEFAULT_TELEGRAM_CONFIG.botToken
+            ),
+            chatId: DEFAULT_TELEGRAM_CONFIG.chatId,
+            messageThreadId: DEFAULT_TELEGRAM_CONFIG.messageThreadId,
+            photoSizesKb,
+            timestamp: new Date().toLocaleTimeString(),
+          }
+        );
+        setSubmitStage('idle');
+        return;
+      }
+
+      // STEP 3: Save text-only inspection record to Google Sheets & persist local log history
+      setSubmitStage('saving_sheet');
       const newEntry: InspectionLogEntry = {
         id: `log_${Date.now()}`,
         dateStr: formattedDate,
@@ -298,28 +414,45 @@ export default function App() {
         sheetsSynced: false,
       };
 
-      // 3. Append row to Google Sheets (via OAuth API or Apps Script Webhook)
       const sheetSyncRes = await appendInspectionToGoogleSheets(newEntry, {
         spreadsheetId,
         webhookUrl,
+        accessToken: freshToken,
       });
 
       newEntry.sheetsSynced = sheetSyncRes.synced;
       newEntry.sheetRowMode = sheetSyncRes.mode || 'local';
 
-      // 4. Persist to cumulative local history (keep up to 30 most recent entries with compressed thumbnails)
+      if (sheetSyncRes.spreadsheetId) {
+        handleSpreadsheetIdChange(sheetSyncRes.spreadsheetId);
+      }
+
       const updatedLogs = [newEntry, ...logs].slice(0, 30);
       setLogs(updatedLogs);
       try {
         localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(updatedLogs));
       } catch {
-        // If localStorage quota reached, store latest 10
         localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(updatedLogs.slice(0, 10)));
       }
 
+      setSubmitStage('done');
       setSubmitSuccess(true);
     } catch (err: any) {
-      setSubmitError(err?.message || 'Submission failed');
+      const safeMsg = maskSensitiveToken(
+        err?.message || 'Unexpected error during report submission',
+        DEFAULT_TELEGRAM_CONFIG.botToken
+      );
+      setDebugError({
+        stage: activeStage,
+        httpStatus: 'Client Exception',
+        errorCode: 'UNEXPECTED_EXCEPTION',
+        description: safeMsg,
+        chatId: DEFAULT_TELEGRAM_CONFIG.chatId,
+        messageThreadId: DEFAULT_TELEGRAM_CONFIG.messageThreadId,
+        photoSizesKb,
+        timestamp: new Date().toLocaleTimeString(),
+      });
+      setSubmitStage('idle');
     } finally {
       setIsSubmitting(false);
     }
@@ -333,6 +466,8 @@ export default function App() {
     setNotes('');
     setSubmitSuccess(false);
     setSubmitError(null);
+    setDebugError(null);
+    setSubmitStage('idle');
   };
 
   const previewTelegramText = buildTelegramSummaryMessage({
@@ -433,7 +568,7 @@ export default function App() {
             </h1>
           </div>
 
-          <div className="flex items-center gap-4 shrink-0">
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
             <div className="text-right">
               <div className="text-xs font-medium text-slate-500">
                 {lang === 'ko' ? '필수 점검 진행률' : 'Progreso de Inspección'}
@@ -445,6 +580,45 @@ export default function App() {
                 </span>
               </div>
             </div>
+
+            {googleUser ? (
+              <a
+                href={
+                  spreadsheetId.trim()
+                    ? `https://docs.google.com/spreadsheets/d/${
+                        spreadsheetId.includes('/spreadsheets/d/')
+                          ? spreadsheetId.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/)?.[1] ||
+                            spreadsheetId
+                          : spreadsheetId.trim()
+                      }/edit`
+                    : '#sheets-log'
+                }
+                target={spreadsheetId.trim() ? '_blank' : undefined}
+                rel={spreadsheetId.trim() ? 'noopener noreferrer' : undefined}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-xs font-semibold text-emerald-800 flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                <span>
+                  {lang === 'ko' ? '구글 시트 연결됨' : 'Sheets Conectado'}
+                </span>
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                disabled={isSigningIn}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <span>
+                  {isSigningIn
+                    ? '...'
+                    : lang === 'ko'
+                    ? `구글 시트 연결 (${DEFAULT_GOOGLE_ACCOUNT.split('@')[0]})`
+                    : `Conectar Sheets (${DEFAULT_GOOGLE_ACCOUNT.split('@')[0]})`}
+                </span>
+              </button>
+            )}
+
             <a
               href={DEFAULT_TELEGRAM_CONFIG.topicUrl}
               target="_blank"
@@ -528,6 +702,9 @@ export default function App() {
                 lang={lang}
                 photo={photoSlot1}
                 onPhotoChange={setPhotoSlot1}
+                onCompressingChange={(c) =>
+                  setCompressingSlots((prev) => ({ ...prev, 1: c }))
+                }
                 onPreviewImage={(url, title) => setPreviewModal({ url, title })}
               />
 
@@ -539,6 +716,9 @@ export default function App() {
                 lang={lang}
                 photo={photoSlot2}
                 onPhotoChange={setPhotoSlot2}
+                onCompressingChange={(c) =>
+                  setCompressingSlots((prev) => ({ ...prev, 2: c }))
+                }
                 onPreviewImage={(url, title) => setPreviewModal({ url, title })}
               />
 
@@ -550,6 +730,9 @@ export default function App() {
                 lang={lang}
                 photo={photoSlot3}
                 onPhotoChange={setPhotoSlot3}
+                onCompressingChange={(c) =>
+                  setCompressingSlots((prev) => ({ ...prev, 3: c }))
+                }
                 onPreviewImage={(url, title) => setPreviewModal({ url, title })}
               />
             </div>
@@ -681,7 +864,9 @@ export default function App() {
                     <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0" />
                     <div>
                       <h4 className="text-sm font-bold text-emerald-950">
-                        {t.submitSuccessTitle}
+                        {lang === 'ko'
+                          ? '전송 완료 — 사진 3장 및 한·서 보고 메시지 전송 성공'
+                          : 'Envío completado — 3 fotos e informe bilingüe enviados'}
                       </h4>
                       <p className="text-xs text-emerald-800 mt-1">
                         {t.submitSuccessDesc}
@@ -692,7 +877,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={resetFormForNewInspection}
-                      className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                       <span>{t.newInspectionBtn}</span>
@@ -701,7 +886,7 @@ export default function App() {
                       href={DEFAULT_TELEGRAM_CONFIG.topicUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="min-h-[42px] px-4 py-2 rounded-xl bg-white border border-emerald-300 hover:bg-emerald-100/50 text-emerald-900 text-xs font-bold flex items-center gap-1.5"
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-emerald-300 hover:bg-emerald-100/50 text-emerald-900 text-xs font-bold flex items-center gap-1.5"
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
                       <span>Telegram (23703)</span>
@@ -709,24 +894,149 @@ export default function App() {
                   </div>
                 </div>
               ) : (
-                <button
-                  type="submit"
-                  disabled={!isAllValid || isSubmitting}
-                  className={`w-full min-h-[56px] px-6 py-3.5 rounded-xl text-sm sm:text-base font-bold flex items-center justify-center gap-2.5 transition-all ${
-                    isAllValid && !isSubmitting
-                      ? 'bg-blue-700 hover:bg-blue-800 active:scale-[0.99] text-white shadow-md shadow-blue-900/10 cursor-pointer'
-                      : 'bg-slate-200 text-slate-500 cursor-not-allowed'
-                  }`}
-                >
-                  <Send className="w-5 h-5 shrink-0" />
-                  <span>
-                    {isSubmitting
-                      ? t.submittingBtn
-                      : isAllValid
-                      ? t.submitBtnReady
-                      : t.submitBtnDisabled}
-                  </span>
-                </button>
+                <div className="space-y-3">
+                  <button
+                    type="submit"
+                    disabled={!isAllValid || isSubmitting || isAnyCompressing}
+                    className={`w-full min-h-[56px] px-6 py-3.5 rounded-xl text-sm sm:text-base font-bold flex items-center justify-center gap-2.5 transition-all ${
+                      isAllValid && !isSubmitting && !isAnyCompressing
+                        ? 'bg-blue-700 hover:bg-blue-800 active:scale-[0.99] text-white shadow-md shadow-blue-900/10 cursor-pointer'
+                        : 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                    }`}
+                  >
+                    {isSubmitting || isAnyCompressing ? (
+                      <Loader2 className="w-5 h-5 shrink-0 animate-spin" />
+                    ) : (
+                      <Send className="w-5 h-5 shrink-0" />
+                    )}
+                    <span>
+                      {isAnyCompressing
+                        ? lang === 'ko'
+                          ? '사진 압축 중...'
+                          : 'Comprimiendo fotos...'
+                        : submitStage === 'sending_photos'
+                        ? lang === 'ko'
+                          ? '사진 3장 전송 중 (1/2)...'
+                          : 'Enviando 3 fotos (1/2)...'
+                        : submitStage === 'sending_text'
+                        ? lang === 'ko'
+                          ? '보고 메시지 전송 중 (2/2)...'
+                          : 'Enviando informe de texto (2/2)...'
+                        : submitStage === 'saving_sheet'
+                        ? lang === 'ko'
+                          ? '구글 시트 기록 중...'
+                          : 'Guardando registro en Sheets...'
+                        : submitStage === 'done'
+                        ? lang === 'ko'
+                          ? '전송 완료'
+                          : 'Envío completado'
+                        : isAllValid
+                        ? t.submitBtnReady
+                        : t.submitBtnDisabled}
+                    </span>
+                  </button>
+
+                  {/* Clear Missing Requirement Guide below disabled button */}
+                  {!isAllValid && !isAnyCompressing && (
+                    <div className="p-3 rounded-xl bg-amber-50/90 border border-amber-200 text-amber-900 text-xs space-y-1">
+                      <p className="font-semibold flex items-center gap-1.5">
+                        <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                        <span>
+                          {lang === 'ko'
+                            ? '사진 3장을 모두 업로드하고 소등 확인을 체크해야 전송할 수 있습니다.'
+                            : 'Debe subir las 3 fotos y marcar la confirmación de luces apagadas para enviar.'}
+                        </span>
+                      </p>
+                      <p className="text-[11px] text-amber-800 pl-5.5">
+                        {lang === 'ko' ? '누락된 항목:' : 'Elementos faltantes:'}{' '}
+                        <strong className="font-bold">{missingItems.join(', ')}</strong>
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Masked Red Debug Error Box on Telegram Failure */}
+                  {debugError && (
+                    <div className="p-4 rounded-xl bg-rose-50 border border-rose-300 text-rose-950 space-y-3">
+                      <div className="flex items-center justify-between gap-2 pb-2 border-b border-rose-200">
+                        <div className="flex items-center gap-1.5">
+                          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                          <h4 className="text-xs font-bold text-rose-900">
+                            {lang === 'ko'
+                              ? '텔레그램 전송 오류 디버그 리포트'
+                              : 'Informe de depuración de error de Telegram'}
+                          </h4>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleCopyDebugError}
+                          className="min-h-[34px] px-3 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+                        >
+                          {copiedDebug ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {copiedDebug
+                              ? lang === 'ko'
+                                ? '복사됨'
+                                : 'Copiado'
+                              : lang === 'ko'
+                              ? '에러 내용 복사'
+                              : 'Copiar error'}
+                          </span>
+                        </button>
+                      </div>
+
+                      <dl className="grid grid-cols-1 gap-1.5 text-xs">
+                        <div className="flex flex-wrap gap-x-2">
+                          <dt className="font-semibold text-rose-800">1. 실패 단계:</dt>
+                          <dd className="font-mono-tabular font-bold text-rose-950">
+                            {debugError.stage}
+                          </dd>
+                        </div>
+                        <div className="flex flex-wrap gap-x-2">
+                          <dt className="font-semibold text-rose-800">2. HTTP 상태 코드:</dt>
+                          <dd className="font-mono-tabular font-bold text-rose-950">
+                            {debugError.httpStatus}
+                          </dd>
+                        </div>
+                        <div className="space-y-0.5">
+                          <dt className="font-semibold text-rose-800">
+                            3. API error_code / description 원문:
+                          </dt>
+                          <dd className="p-2 rounded-lg bg-white/80 border border-rose-200 font-mono-tabular text-[11px] text-rose-950 break-words">
+                            [{debugError.errorCode ?? 'N/A'}]{' '}
+                            {maskSensitiveToken(
+                              debugError.description,
+                              DEFAULT_TELEGRAM_CONFIG.botToken
+                            )}
+                          </dd>
+                        </div>
+                        <div className="flex flex-wrap gap-x-2">
+                          <dt className="font-semibold text-rose-800">
+                            4. chat_id / message_thread_id:
+                          </dt>
+                          <dd className="font-mono-tabular text-rose-950">
+                            {debugError.chatId} / {debugError.messageThreadId}
+                          </dd>
+                        </div>
+                        <div className="space-y-0.5">
+                          <dt className="font-semibold text-rose-800">
+                            5. 압축 후 사진 크기 (KB):
+                          </dt>
+                          <dd className="font-mono-tabular text-[11px] text-rose-950">
+                            1. 대문 (door1.jpg): <strong>{debugError.photoSizesKb.door1} KB</strong>
+                            {' · '}2. 현관문 (door2.jpg):{' '}
+                            <strong>{debugError.photoSizesKb.door2} KB</strong>
+                            {' · '}3. 식당 철문 (door3.jpg):{' '}
+                            <strong>{debugError.photoSizesKb.door3} KB</strong>
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
+                  )}
+                </div>
               )}
 
               <p className="text-[11px] text-slate-500 text-center">
@@ -818,9 +1128,28 @@ export default function App() {
               <div>
                 <strong>{t.tableColLights}:</strong> {t.lightsYesBadge}
               </div>
+              <div className="pt-1 border-t border-slate-200/80 text-slate-700">
+                <strong>Google Sheets:</strong>{' '}
+                <span className="font-mono-tabular">
+                  {googleUser?.email || DEFAULT_GOOGLE_ACCOUNT}
+                </span>
+                {googleUser ? (
+                  <span className="text-emerald-700 font-semibold">
+                    {' '}
+                    ({lang === 'ko' ? '연결됨' : 'Conectado'})
+                  </span>
+                ) : webhookUrl.trim().startsWith('https://script.google.com') ? (
+                  <span className="text-emerald-700 font-semibold"> (Webhook)</span>
+                ) : (
+                  <span className="text-amber-700 font-semibold">
+                    {' '}
+                    ({lang === 'ko' ? '전송 시 구글 계정 1회 승인 필요' : 'Requiere inicio de sesión'})
+                  </span>
+                )}
+              </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2.5 pt-2">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setShowConfirmModal(false)}
@@ -828,13 +1157,35 @@ export default function App() {
               >
                 {t.cancelBtn}
               </button>
-              <button
-                type="button"
-                onClick={executeReportSubmission}
-                className="min-h-[42px] px-5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer"
-              >
-                {t.confirmBtn}
-              </button>
+
+              {!googleUser && !webhookUrl.trim().startsWith('https://script.google.com') ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => executeReportSubmission({ connectGoogleFirst: false })}
+                    className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-800 cursor-pointer"
+                  >
+                    {lang === 'ko' ? '텔레그램만 보고' : 'Solo Telegram'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => executeReportSubmission({ connectGoogleFirst: true })}
+                    className="min-h-[42px] px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer"
+                  >
+                    {lang === 'ko'
+                      ? `${DEFAULT_GOOGLE_ACCOUNT.split('@')[0]} 연결 후 시트+텔레 전송`
+                      : `Conectar y Enviar a Sheets + Telegram`}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => executeReportSubmission()}
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer"
+                >
+                  {t.confirmBtn}
+                </button>
+              )}
             </div>
           </div>
         </div>

@@ -1,13 +1,15 @@
 import { PhotoSlotData } from '../i18n';
 
 /**
- * Compresses an uploaded/captured image File or Blob into a lightweight JPEG data URL
- * so mobile uploads to Telegram / Google Sheets are fast and reliable on cellular connections.
+ * Compresses an uploaded/captured image File or Blob using HTML5 Canvas into an ultra-lightweight
+ * JPEG Blob/File (max longest dimension 640px, image/jpeg, quality 0.45; ~20-60KB per image)
+ * ready for immediate Telegram multipart/form-data upload.
  */
 export async function compressImageFile(
   file: File | Blob,
-  maxDimension = 960,
-  quality = 0.78
+  targetFileName: string = 'door.jpg',
+  maxDimension = 640,
+  quality = 0.45
 ): Promise<PhotoSlotData> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -18,11 +20,11 @@ export async function compressImageFile(
       img.onload = () => {
         let { width, height } = img;
         if (width > maxDimension || height > maxDimension) {
-          if (width > height) {
-            height = Math.round((height * maxDimension) / width);
+          if (width >= height) {
+            height = Math.max(1, Math.round((height * maxDimension) / width));
             width = maxDimension;
           } else {
-            width = Math.round((width * maxDimension) / height);
+            width = Math.max(1, Math.round((width * maxDimension) / height));
             height = maxDimension;
           }
         }
@@ -41,58 +43,51 @@ export async function compressImageFile(
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
 
-        const dataUrl = canvas.toDataURL('image/jpeg', quality);
-        const approximateBytes = Math.round((dataUrl.length * 3) / 4);
-        const sizeKb = Math.max(1, Math.round(approximateBytes / 1024));
-        const now = new Date();
-        const timestamp = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              reject(new Error('Failed to compress image to JPEG Blob'));
+              return;
+            }
 
-        resolve({
-          dataUrl,
-          fileName: file instanceof File ? file.name : `capture_${Date.now()}.jpg`,
-          timestamp,
-          width,
-          height,
-          sizeKb,
-        });
+            const compressedFile = new File([blob], targetFileName, {
+              type: 'image/jpeg',
+              lastModified: Date.now(),
+            });
+
+            const previewReader = new FileReader();
+            previewReader.onerror = () =>
+              reject(new Error('Failed to generate compressed image preview'));
+            previewReader.onload = () => {
+              const dataUrl = previewReader.result as string;
+              const sizeBytes = compressedFile.size;
+              const sizeKb = Math.max(0.1, Number((sizeBytes / 1024).toFixed(1)));
+              const now = new Date();
+              const timestamp = now.toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              });
+
+              resolve({
+                dataUrl,
+                blob: compressedFile,
+                fileName: targetFileName,
+                timestamp,
+                width,
+                height,
+                sizeKb,
+                sizeBytes,
+              });
+            };
+            previewReader.readAsDataURL(compressedFile);
+          },
+          'image/jpeg',
+          quality
+        );
       };
       img.src = event.target?.result as string;
     };
     reader.readAsDataURL(file);
-  });
-}
-
-/**
- * Creates a more compact thumbnail dataURL for Google Sheets cell storage if needed
- */
-export async function createSheetThumbnailDataUrl(dataUrl: string, maxDim = 320): Promise<string> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onerror = () => resolve(dataUrl);
-    img.onload = () => {
-      let { width, height } = img;
-      if (width > maxDim || height > maxDim) {
-        if (width > height) {
-          height = Math.round((height * maxDim) / width);
-          width = maxDim;
-        } else {
-          width = Math.round((width * maxDim) / height);
-          height = maxDim;
-        }
-      }
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve(dataUrl);
-        return;
-      }
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, width, height);
-      ctx.drawImage(img, 0, 0, width, height);
-      resolve(canvas.toDataURL('image/jpeg', 0.65));
-    };
-    img.src = dataUrl;
   });
 }

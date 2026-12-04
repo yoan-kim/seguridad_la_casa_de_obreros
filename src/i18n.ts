@@ -86,11 +86,13 @@ export function getRecommendedInspectorForDate(
 
 export interface PhotoSlotData {
   dataUrl: string;
+  blob: File;
   fileName: string;
   timestamp: string;
   width: number;
   height: number;
   sizeKb: number;
+  sizeBytes: number;
 }
 
 export interface InspectionLogEntry {

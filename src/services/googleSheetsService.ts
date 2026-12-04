@@ -14,11 +14,18 @@ export const SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
 ];
 
+export const DEFAULT_GOOGLE_ACCOUNT = 'kya98920933@gmail.com';
+export const DEFAULT_SPREADSHEET_TITLE =
+  '성전 보안 점검 누적 대장 (Registro de Seguridad del Templo)';
+
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 const auth = getAuth(app);
 
 const provider = new GoogleAuthProvider();
 SCOPES.forEach((scope) => provider.addScope(scope));
+provider.setCustomParameters({
+  login_hint: DEFAULT_GOOGLE_ACCOUNT,
+});
 
 let isSigningIn = false;
 let cachedAccessToken: string | null = null;
@@ -86,76 +93,8 @@ export function extractSpreadsheetId(input: string): string {
 }
 
 /**
- * Upload a base64 photo to the user's Google Drive (`drive.file` scope) and make it viewable
- * so Google Sheets `=IMAGE("https://drive.google.com/uc?export=view&id=...")` renders the actual photo inside the cell.
- */
-async function uploadPhotoToDriveForSheet(
-  accessToken: string,
-  dataUrl: string,
-  fileName: string
-): Promise<string | null> {
-  try {
-    const base64Data = dataUrl.split(',')[1];
-    if (!base64Data) return null;
-
-    const metadata = {
-      name: fileName,
-      mimeType: 'image/jpeg',
-    };
-
-    const boundary = '-------314159265358979323846';
-    const delimiter = `\r\n--${boundary}\r\n`;
-    const closeDelimiter = `\r\n--${boundary}--`;
-
-    const multipartRequestBody =
-      delimiter +
-      'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-      JSON.stringify(metadata) +
-      delimiter +
-      'Content-Type: image/jpeg\r\n' +
-      'Content-Transfer-Encoding: base64\r\n\r\n' +
-      base64Data +
-      closeDelimiter;
-
-    const uploadRes = await fetch(
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink,webContentLink',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': `multipart/related; boundary=${boundary}`,
-        },
-        body: multipartRequestBody,
-      }
-    );
-
-    if (!uploadRes.ok) return null;
-    const fileData = await uploadRes.json();
-    const fileId = fileData.id;
-    if (!fileId) return null;
-
-    // Grant anyone with link reader permission so Google Sheets =IMAGE() can render it
-    await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/permissions`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        role: 'reader',
-        type: 'anyone',
-      }),
-    });
-
-    return `https://drive.google.com/uc?export=view&id=${fileId}`;
-  } catch (e) {
-    console.warn('Failed to upload image to Drive for Sheet formula:', e);
-    return null;
-  }
-}
-
-/**
- * Creates a brand-new Google Spreadsheet pre-formatted with header columns for Temple Security Inspection.
+ * Creates a brand-new Google Spreadsheet pre-formatted with text-only header columns
+ * for Temple Security Inspection. (Photos are sent exclusively to Telegram.)
  */
 export async function createSecuritySpreadsheet(
   accessToken: string
@@ -168,7 +107,7 @@ export async function createSecuritySpreadsheet(
     },
     body: JSON.stringify({
       properties: {
-        title: '성전 보안 점검 누적 대장 (Registro de Seguridad del Templo)',
+        title: DEFAULT_SPREADSHEET_TITLE,
       },
     }),
   });
@@ -180,30 +119,29 @@ export async function createSecuritySpreadsheet(
 
   const data = await createRes.json();
   const spreadsheetId = data.spreadsheetId;
-  const firstSheetName = data.sheets?.[0]?.properties?.title || 'Sheet1';
+  const firstSheetProps = data.sheets?.[0]?.properties;
+  const firstSheetName = firstSheetProps?.title || 'Sheet1';
+  const firstSheetId = firstSheetProps?.sheetId ?? 0;
 
-  // Populate header row
+  // Populate text-only header row
   const headers = [
     [
       '날짜 (Fecha)',
       '시간 (Hora)',
       '요일 (Día)',
       '담당자 (Encargado)',
-      '1. 대문 (Puerta Principal)',
-      '2. 현관문 (Puerta de Entrada)',
-      '3. 식당 철문 (Puerta del Comedor)',
+      '1. 대문 확인 (Puerta Principal)',
+      '2. 현관문 확인 (Puerta de Entrada)',
+      '3. 식당 철문 확인 (Puerta del Comedor)',
       '4. 모든 불 소등 확인 (Luces Apagadas)',
       '특이사항 메모 (Notas)',
-      '대문 사진 링크',
-      '현관문 사진 링크',
-      '식당 철문 사진 링크',
     ],
   ];
 
   await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
       firstSheetName
-    )}!A1:L1?valueInputOption=USER_ENTERED`,
+    )}!A1:I1?valueInputOption=USER_ENTERED`,
     {
       method: 'PUT',
       headers: {
@@ -214,10 +152,88 @@ export async function createSecuritySpreadsheet(
     }
   );
 
+  // Freeze header row for clean readability
+  await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        requests: [
+          {
+            updateSheetProperties: {
+              properties: {
+                sheetId: firstSheetId,
+                gridProperties: { frozenRowCount: 1 },
+              },
+              fields: 'gridProperties.frozenRowCount',
+            },
+          },
+          {
+            updateDimensionProperties: {
+              range: {
+                sheetId: firstSheetId,
+                dimension: 'COLUMNS',
+                startIndex: 4,
+                endIndex: 7,
+              },
+              properties: { pixelSize: 160 },
+              fields: 'pixelSize',
+            },
+          },
+        ],
+      }),
+    }
+  ).catch(() => {});
+
   return {
     spreadsheetId,
-    spreadsheetUrl: data.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
+    spreadsheetUrl:
+      data.spreadsheetUrl ||
+      `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
   };
+}
+
+/**
+ * Automatically finds an existing Temple Security spreadsheet created by this app in the signed-in
+ * Google account (default: kya98920933@gmail.com), or creates one automatically if none exists yet.
+ */
+export async function findOrCreateDefaultSecuritySpreadsheet(
+  accessToken: string
+): Promise<{ spreadsheetId: string; spreadsheetUrl: string; created: boolean }> {
+  try {
+    const query = `name='${DEFAULT_SPREADSHEET_TITLE.replace(/'/g, "\\'")}' and mimeType='application/vnd.google-apps.spreadsheet' and trashed=false`;
+    const searchRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+        query
+      )}&fields=files(id,name,webViewLink)&orderBy=modifiedTime desc&pageSize=1`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+
+    if (searchRes.ok) {
+      const searchData = await searchRes.json();
+      const existing = searchData.files?.[0];
+      if (existing?.id) {
+        return {
+          spreadsheetId: existing.id,
+          spreadsheetUrl:
+            existing.webViewLink ||
+            `https://docs.google.com/spreadsheets/d/${existing.id}/edit`,
+          created: false,
+        };
+      }
+    }
+  } catch (e) {
+    console.warn('Drive lookup for default spreadsheet failed, creating new:', e);
+  }
+
+  const created = await createSecuritySpreadsheet(accessToken);
+  return { ...created, created: true };
 }
 
 /**
@@ -230,62 +246,75 @@ export async function appendInspectionToGoogleSheets(
   options: {
     spreadsheetId?: string;
     webhookUrl?: string;
+    accessToken?: string | null;
   }
-): Promise<{ synced: boolean; mode?: 'oauth' | 'webhook'; error?: string }> {
-  const token = await getAccessToken();
-  const cleanSheetId = options.spreadsheetId ? extractSpreadsheetId(options.spreadsheetId) : '';
+): Promise<{
+  synced: boolean;
+  mode?: 'oauth' | 'webhook';
+  spreadsheetId?: string;
+  error?: string;
+}> {
+  const token = options.accessToken || (await getAccessToken());
+  let cleanSheetId = options.spreadsheetId
+    ? extractSpreadsheetId(options.spreadsheetId)
+    : '';
 
   // Path A: Direct Google Sheets API via OAuth token
-  if (token && cleanSheetId) {
+  if (token) {
     try {
+      // Auto-discover or create the default spreadsheet if no Spreadsheet ID is configured yet
+      if (!cleanSheetId) {
+        const resolved = await findOrCreateDefaultSecuritySpreadsheet(token);
+        cleanSheetId = resolved.spreadsheetId;
+      }
+
       // Fetch metadata first to avoid hardcoding "Sheet1"
-      const metaRes = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${cleanSheetId}?fields=sheets.properties.title`,
+      let metaRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${cleanSheetId}?fields=sheets.properties(sheetId,title)`,
         {
           headers: { Authorization: `Bearer ${token}` },
         }
       );
+
+      // If the saved spreadsheet ID is inaccessible or deleted, auto-find/create the default spreadsheet
+      if (!metaRes.ok) {
+        const resolved = await findOrCreateDefaultSecuritySpreadsheet(token);
+        cleanSheetId = resolved.spreadsheetId;
+        metaRes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${cleanSheetId}?fields=sheets.properties(sheetId,title)`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+      }
 
       if (!metaRes.ok) {
         throw new Error('Could not access the specified Google Spreadsheet.');
       }
 
       const metaData = await metaRes.json();
-      const sheetTitle = metaData.sheets?.[0]?.properties?.title || 'Sheet1';
+      const sheetProps = metaData.sheets?.[0]?.properties;
+      const sheetTitle = sheetProps?.title || 'Sheet1';
 
-      // Upload the 3 photos to Drive so =IMAGE() renders inside the spreadsheet cells
-      const prefix = `${entry.dateStr}_${entry.inspector}`;
-      const [url1, url2, url3] = await Promise.all([
-        uploadPhotoToDriveForSheet(token, entry.photos.mainGate, `${prefix}_1_MainGate.jpg`),
-        uploadPhotoToDriveForSheet(token, entry.photos.frontDoor, `${prefix}_2_FrontDoor.jpg`),
-        uploadPhotoToDriveForSheet(token, entry.photos.diningIronDoor, `${prefix}_3_DiningIronDoor.jpg`),
-      ]);
-
-      const cellPhoto1 = url1 ? `=IMAGE("${url1}")` : '촬영 완료 (Foto 1 OK)';
-      const cellPhoto2 = url2 ? `=IMAGE("${url2}")` : '촬영 완료 (Foto 2 OK)';
-      const cellPhoto3 = url3 ? `=IMAGE("${url3}")` : '촬영 완료 (Foto 3 OK)';
-
+      // Text-only cumulative inspection log (photos are sent exclusively to Telegram)
       const rowValues = [
         [
           entry.dateStr,
           entry.timeStr,
           `${entry.dayOfWeekKo} (${entry.dayOfWeekEs})`,
           entry.inspector,
-          cellPhoto1,
-          cellPhoto2,
-          cellPhoto3,
+          '촬영 및 텔레그램 전송 완료 (Foto 1 OK)',
+          '촬영 및 텔레그램 전송 완료 (Foto 2 OK)',
+          '촬영 및 텔레그램 전송 완료 (Foto 3 OK)',
           entry.lightsOffConfirmed ? '네 / Sí (확인 완료)' : '아니오',
           entry.notes || '-',
-          url1 || 'Local Storage',
-          url2 || 'Local Storage',
-          url3 || 'Local Storage',
         ],
       ];
 
       const appendRes = await fetch(
         `https://sheets.googleapis.com/v4/spreadsheets/${cleanSheetId}/values/${encodeURIComponent(
           sheetTitle
-        )}!A:L:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+        )}!A:I:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
         {
           method: 'POST',
           headers: {
@@ -301,17 +330,20 @@ export async function appendInspectionToGoogleSheets(
         throw new Error(errText);
       }
 
-      return { synced: true, mode: 'oauth' };
+      return { synced: true, mode: 'oauth', spreadsheetId: cleanSheetId };
     } catch (err: any) {
       console.error('OAuth Sheets append error:', err);
       // Fall through to webhook if configured
       if (!options.webhookUrl) {
-        return { synced: false, error: err?.message || 'Google Sheets API sync failed' };
+        return {
+          synced: false,
+          error: err?.message || 'Google Sheets API sync failed',
+        };
       }
     }
   }
 
-  // Path B: Google Apps Script Webhook URL (Zero-Login GitHub Pages compatible)
+  // Path B: Google Apps Script Webhook URL (Zero-Login GitHub Pages compatible, text-only payload)
   if (options.webhookUrl && options.webhookUrl.trim().startsWith('https://script.google.com')) {
     try {
       await fetch(options.webhookUrl.trim(), {
@@ -325,9 +357,9 @@ export async function appendInspectionToGoogleSheets(
           time: entry.timeStr,
           dayOfWeek: `${entry.dayOfWeekKo} (${entry.dayOfWeekEs})`,
           inspector: entry.inspector,
-          photoMainGate: entry.photos.mainGate,
-          photoFrontDoor: entry.photos.frontDoor,
-          photoDiningIronDoor: entry.photos.diningIronDoor,
+          photoMainGate: '촬영 및 텔레그램 전송 완료 (Foto 1 OK)',
+          photoFrontDoor: '촬영 및 텔레그램 전송 완료 (Foto 2 OK)',
+          photoDiningIronDoor: '촬영 및 텔레그램 전송 완료 (Foto 3 OK)',
           lightsOffConfirmed: '네 / Sí',
           notes: entry.notes || '',
         }),
@@ -348,32 +380,22 @@ export const APPS_SCRIPT_TEMPLATE = `function doPost(e) {
   if (sheet.getLastRow() === 0) {
     sheet.appendRow([
       "날짜 (Fecha)", "시간 (Hora)", "요일 (Día)", "담당자 (Encargado)",
-      "1. 대문 사진", "2. 현관문 사진", "3. 식당 철문 사진",
+      "1. 대문 확인", "2. 현관문 확인", "3. 식당 철문 확인",
       "4. 소등 확인 (Luces)", "특이사항 (Notas)"
     ]);
   }
   
-  // Google Drive에 사진 3장 자동 저장 후 시트에 =IMAGE() 수식으로 삽입
-  var folderName = "Temple_Security_Photos";
-  var folders = DriveApp.getFoldersByName(folderName);
-  var folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(folderName);
-  
-  function savePhoto(dataUrl, label) {
-    if (!dataUrl || dataUrl.indexOf("base64,") === -1) return "";
-    var bytes = Utilities.base64Decode(dataUrl.split("base64,")[1]);
-    var blob = Utilities.newBlob(bytes, "image/jpeg", data.date + "_" + data.inspector + "_" + label + ".jpg");
-    var file = folder.createFile(blob);
-    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-    return '=IMAGE("https://drive.google.com/uc?export=view&id=' + file.getId() + '")';
-  }
-  
-  var img1 = savePhoto(data.photoMainGate, "1_MainGate");
-  var img2 = savePhoto(data.photoFrontDoor, "2_FrontDoor");
-  var img3 = savePhoto(data.photoDiningIronDoor, "3_DiningDoor");
-  
+  // 텍스트 점검 기록만 시트에 누적 저장 (사진은 텔레그램 소주제방으로만 전송)
   sheet.appendRow([
-    data.date, data.time, data.dayOfWeek, data.inspector,
-    img1, img2, img3, data.lightsOffConfirmed, data.notes
+    data.date,
+    data.time,
+    data.dayOfWeek,
+    data.inspector,
+    data.photoMainGate || "촬영 및 텔레그램 전송 완료",
+    data.photoFrontDoor || "촬영 및 텔레그램 전송 완료",
+    data.photoDiningIronDoor || "촬영 및 텔레그램 전송 완료",
+    data.lightsOffConfirmed,
+    data.notes
   ]);
   
   return ContentService.createTextOutput(JSON.stringify({ ok: true }))

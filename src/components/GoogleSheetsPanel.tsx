@@ -13,7 +13,10 @@ import {
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import { InspectionLogEntry, Language, TRANSLATIONS } from '../i18n';
-import { APPS_SCRIPT_TEMPLATE } from '../services/googleSheetsService';
+import {
+  APPS_SCRIPT_TEMPLATE,
+  DEFAULT_GOOGLE_ACCOUNT,
+} from '../services/googleSheetsService';
 
 interface GoogleSheetsPanelProps {
   lang: Language;
@@ -114,6 +117,22 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
             <h2 className="text-lg font-bold text-slate-900">{t.sheetSectionTitle}</h2>
           </div>
           <p className="text-xs text-slate-500 mt-1">{t.sheetSectionDesc}</p>
+          <p className="text-xs text-slate-600 mt-1">
+            {lang === 'ko' ? '기본 연결 계정:' : 'Cuenta predeterminada:'}{' '}
+            <strong className="font-mono-tabular text-slate-900">
+              {DEFAULT_GOOGLE_ACCOUNT}
+            </strong>
+            <span aria-hidden="true"> · </span>
+            <span className={googleUser ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-medium'}>
+              {googleUser
+                ? lang === 'ko'
+                  ? '세션 연결 활성화됨 (텍스트 점검 기록 자동 누적 · 사진은 텔레그램 전용)'
+                  : 'Sesión activa (registro de texto en Sheets · fotos solo a Telegram)'
+                : lang === 'ko'
+                ? '로그인 시 시트 자동 탐색/생성 및 텍스트 기록 누적'
+                : 'Al iniciar sesión se crea/conecta la hoja automáticamente'}
+            </span>
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -152,7 +171,13 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
                     <path fill="none" d="M0 0h48v48H0z"></path>
                   </svg>
                 </div>
-                <span className="gsi-material-button-contents">{t.googleSignInBtn}</span>
+                <span className="gsi-material-button-contents">
+                  {isSigningIn
+                    ? '...'
+                    : lang === 'ko'
+                    ? `${DEFAULT_GOOGLE_ACCOUNT} 연결`
+                    : `Conectar ${DEFAULT_GOOGLE_ACCOUNT}`}
+                </span>
               </div>
             </button>
           ) : (
@@ -164,7 +189,7 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
               <button
                 type="button"
                 onClick={onGoogleLogout}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs font-medium text-slate-600 flex items-center gap-1"
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs font-medium text-slate-600 flex items-center gap-1 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>{t.googleDisconnectBtn}</span>
@@ -176,7 +201,7 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
             <button
               type="button"
               onClick={exportLogsToCsv}
-              className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 whitespace-nowrap"
+              className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               <span>{t.exportCsvBtn}</span>
@@ -256,8 +281,8 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
           <div className="flex items-center justify-between">
             <span className="font-semibold text-amber-300">
               {lang === 'ko'
-                ? '💡 GitHub Pages에서 8명의 봉사자가 구글 로그인 없이도 시트에 사진 3장과 기록을 자동 누적하는 방법'
-                : '💡 Cómo acumular registros y 3 fotos en Google Sheets desde GitHub Pages sin pedir inicio de sesión'}
+                ? '💡 GitHub Pages에서 8명의 봉사자가 구글 로그인 없이도 시트에 텍스트 점검 기록을 자동 누적하는 방법'
+                : '💡 Cómo acumular registros de texto en Google Sheets desde GitHub Pages sin pedir inicio de sesión'}
             </span>
             <button
               type="button"

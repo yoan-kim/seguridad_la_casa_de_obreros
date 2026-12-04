@@ -11,6 +11,7 @@ interface PhotoUploadSlotProps {
   photo: PhotoSlotData | null;
   onPhotoChange: (photo: PhotoSlotData | null) => void;
   onPreviewImage: (dataUrl: string, title: string) => void;
+  onCompressingChange?: (isCompressing: boolean) => void;
 }
 
 export const PhotoUploadSlot: React.FC<PhotoUploadSlotProps> = ({
@@ -21,6 +22,7 @@ export const PhotoUploadSlot: React.FC<PhotoUploadSlotProps> = ({
   photo,
   onPhotoChange,
   onPreviewImage,
+  onCompressingChange,
 }) => {
   const t = TRANSLATIONS[lang];
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -49,18 +51,25 @@ export const PhotoUploadSlot: React.FC<PhotoUploadSlotProps> = ({
     setIsLiveCameraOpen(false);
   };
 
+  const targetFileName = `door${slotNumber}.jpg`;
+
+  const setCompressingState = (compressing: boolean) => {
+    setIsCompressing(compressing);
+    onCompressingChange?.(compressing);
+  };
+
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    setIsCompressing(true);
+    setCompressingState(true);
     try {
-      const compressed = await compressImageFile(file);
+      const compressed = await compressImageFile(file, targetFileName, 640, 0.45);
       onPhotoChange(compressed);
     } catch (err) {
       console.error('Failed to process photo:', err);
     } finally {
-      setIsCompressing(false);
+      setCompressingState(false);
       e.target.value = '';
     }
   };
@@ -136,19 +145,19 @@ export const PhotoUploadSlot: React.FC<PhotoUploadSlotProps> = ({
 
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     stopLiveCamera();
-    setIsCompressing(true);
+    setCompressingState(true);
 
     canvas.toBlob(
       async (blob) => {
         if (blob) {
           try {
-            const compressed = await compressImageFile(blob);
+            const compressed = await compressImageFile(blob, targetFileName, 640, 0.45);
             onPhotoChange(compressed);
           } finally {
-            setIsCompressing(false);
+            setCompressingState(false);
           }
         } else {
-          setIsCompressing(false);
+          setCompressingState(false);
         }
       },
       'image/jpeg',
@@ -203,6 +212,8 @@ export const PhotoUploadSlot: React.FC<PhotoUploadSlotProps> = ({
             <span className="flex items-center gap-1 text-emerald-700">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>{t.photoUploadedStatus}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono-tabular text-slate-600">{photo.sizeKb} KB</span>
             </span>
           ) : (
             <span className="text-amber-700">{t.photoPendingStatus}</span>
@@ -226,14 +237,16 @@ export const PhotoUploadSlot: React.FC<PhotoUploadSlotProps> = ({
               onClick={() => onPreviewImage(photo.dataUrl, title)}
             />
             <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent p-3 flex items-center justify-between text-white text-xs">
-              <div className="font-mono-tabular flex items-center gap-2">
-                <span>{photo.timestamp}</span>
+              <div className="font-mono-tabular flex flex-wrap items-center gap-1.5">
+                <span className="font-semibold">{photo.fileName}</span>
                 <span aria-hidden="true">·</span>
                 <span>
                   {photo.width}×{photo.height}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>{photo.sizeKb} KB</span>
+                <span className="text-emerald-300 font-semibold">{photo.sizeKb} KB</span>
+                <span aria-hidden="true">·</span>
+                <span>{photo.timestamp}</span>
               </div>
               <button
                 type="button"
