@@ -173,6 +173,22 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.WEBHOOK_URL, val);
   };
 
+  const formatGoogleAuthNotice = (err: any): string => {
+    const code = err?.code || '';
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    if (code === 'auth/unauthorized-domain' || String(err?.message || '').includes('unauthorized-domain')) {
+      return lang === 'ko'
+        ? `구글 로그인 건너뜀: 현재 도메인(${host || 'github.io'})이 Firebase 승인 도메인에 미등록 상태입니다. (Firebase Console → Authentication → Settings → Authorized domains에 "${host || 'yoan-kim.github.io'}" 추가 또는 하단 Google Sheets 패널의 Apps Script 웹훅 URL 사용)`
+        : `Inicio de sesión omitido: el dominio (${host || 'github.io'}) no está autorizado en Firebase. Agregue "${host || 'yoan-kim.github.io'}" en Firebase Console o use la URL de Webhook de Apps Script.`;
+    }
+    if (code === 'auth/popup-blocked' || code === 'auth/popup-closed-by-user') {
+      return lang === 'ko'
+        ? '구글 로그인 팝업이 차단되었거나 닫혀 시트 연동을 건너뛰었습니다. (인앱 브라우저에서는 하단 Apps Script 웹훅 URL 사용을 권장합니다.)'
+        : 'Ventana de Google bloqueada o cerrada. Se omitió Google Sheets (use Webhook en navegadores integrados).';
+    }
+    return err?.message || 'Google Sign-In failed';
+  };
+
   const handleGoogleSignIn = async () => {
     setIsSigningIn(true);
     setSubmitError(null);
@@ -192,7 +208,7 @@ export default function App() {
         }
       }
     } catch (err: any) {
-      setSubmitError(err?.message || 'Google Sign-In failed');
+      setSubmitError(formatGoogleAuthNotice(err));
     } finally {
       setIsSigningIn(false);
     }
@@ -313,13 +329,18 @@ export default function App() {
     let activeStage: 'sendMediaGroup' | 'sendMessage' = 'sendMediaGroup';
 
     try {
-      // If user explicitly chose to connect Google Sheets first, run popup within click gesture
+      // Optional Google Sheets OAuth: strictly isolated so auth/unauthorized-domain or popup issues
+      // on GitHub Pages / Telegram in-app browsers NEVER block Telegram photo + text reporting!
       let freshToken: string | null = null;
       if (options?.connectGoogleFirst && !googleUser) {
-        const authRes = await googleSignIn();
-        if (authRes) {
-          setGoogleUser(authRes.user);
-          freshToken = authRes.accessToken;
+        try {
+          const authRes = await googleSignIn();
+          if (authRes) {
+            setGoogleUser(authRes.user);
+            freshToken = authRes.accessToken;
+          }
+        } catch (authErr: any) {
+          setSubmitError(formatGoogleAuthNotice(authErr));
         }
       }
 
@@ -395,6 +416,7 @@ export default function App() {
       }
 
       // STEP 3: Save text-only inspection record to Google Sheets & persist local log history
+      // Isolated so any Sheets/storage issue never invalidates a completed Telegram report
       setSubmitStage('saving_sheet');
       const newEntry: InspectionLogEntry = {
         id: `log_${Date.now()}`,
@@ -414,17 +436,21 @@ export default function App() {
         sheetsSynced: false,
       };
 
-      const sheetSyncRes = await appendInspectionToGoogleSheets(newEntry, {
-        spreadsheetId,
-        webhookUrl,
-        accessToken: freshToken,
-      });
+      try {
+        const sheetSyncRes = await appendInspectionToGoogleSheets(newEntry, {
+          spreadsheetId,
+          webhookUrl,
+          accessToken: freshToken,
+        });
 
-      newEntry.sheetsSynced = sheetSyncRes.synced;
-      newEntry.sheetRowMode = sheetSyncRes.mode || 'local';
+        newEntry.sheetsSynced = sheetSyncRes.synced;
+        newEntry.sheetRowMode = sheetSyncRes.mode || 'local';
 
-      if (sheetSyncRes.spreadsheetId) {
-        handleSpreadsheetIdChange(sheetSyncRes.spreadsheetId);
+        if (sheetSyncRes.spreadsheetId) {
+          handleSpreadsheetIdChange(sheetSyncRes.spreadsheetId);
+        }
+      } catch (sheetErr: any) {
+        console.warn('Non-blocking Google Sheets sync warning:', sheetErr);
       }
 
       const updatedLogs = [newEntry, ...logs].slice(0, 30);
@@ -432,7 +458,11 @@ export default function App() {
       try {
         localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(updatedLogs));
       } catch {
-        localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(updatedLogs.slice(0, 10)));
+        try {
+          localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(updatedLogs.slice(0, 10)));
+        } catch {
+          // Ignore quota error in private browsing
+        }
       }
 
       setSubmitStage('done');
@@ -1162,26 +1192,28 @@ export default function App() {
                 <>
                   <button
                     type="button"
-                    onClick={() => executeReportSubmission({ connectGoogleFirst: false })}
-                    className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-800 cursor-pointer"
+                    onClick={() => executeReportSubmission({ connectGoogleFirst: true })}
+                    className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-800 cursor-pointer"
                   >
-                    {lang === 'ko' ? '텔레그램만 보고' : 'Solo Telegram'}
+                    {lang === 'ko'
+                      ? `${DEFAULT_GOOGLE_ACCOUNT.split('@')[0]} 연결 후 전송`
+                      : `Conectar Sheets y Enviar`}
                   </button>
                   <button
                     type="button"
-                    onClick={() => executeReportSubmission({ connectGoogleFirst: true })}
-                    className="min-h-[42px] px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer"
+                    onClick={() => executeReportSubmission({ connectGoogleFirst: false })}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer"
                   >
                     {lang === 'ko'
-                      ? `${DEFAULT_GOOGLE_ACCOUNT.split('@')[0]} 연결 후 시트+텔레 전송`
-                      : `Conectar y Enviar a Sheets + Telegram`}
+                      ? '텔레그램 즉시 보고 (사진 3장 + 메시지)'
+                      : 'Enviar ahora a Telegram (3 fotos + texto)'}
                   </button>
                 </>
               ) : (
                 <button
                   type="button"
                   onClick={() => executeReportSubmission()}
-                  className="min-h-[42px] px-5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer"
+                  className="min-h-[44px] px-5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer"
                 >
                   {t.confirmBtn}
                 </button>
